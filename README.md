@@ -25,6 +25,13 @@ Download `Canopy-Setup-x.y.z.exe` from the [Releases](../../releases). The setup
 which you can change later in the app, and downloads the AI model (1.1 GB) during installation, checking
 its SHA-256. The setup is not signed: Windows SmartScreen may ask you to confirm with "Run anyway".
 
+## Updates
+
+Canopy updates itself from the GitHub Releases. The setup asks whether to check for updates automatically
+at startup; the gear menu at the top right changes that later and has a "Check for updates" button. An
+update downloads the new setup, checks its SHA-256 against the one GitHub publishes, installs it silently
+and restarts Canopy.
+
 ## Build and try
 
     cargo build --release    # target/release/canopy.exe

@@ -61,7 +61,7 @@ pub fn download() -> Result<PathBuf, String> {
     let (dir, part) = download_target();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let get = |url: &str, out: &Path| -> Result<(), String> {
-        let st = std::process::Command::new("curl.exe")
+        let st = crate::update::curl()
             .args(["-sSfL", "--retry", "3", "-o"])
             .arg(out)
             .arg(url)

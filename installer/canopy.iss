@@ -1,5 +1,5 @@
 ﻿#define AppName "Canopy"
-#define AppVersion "1.0.0"
+#define AppVersion "1.1.0"
 #define ModelFile "Qwen3-1.7B-Q4_K_M.gguf"
 #define ModelUrl "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf"
 #define ModelSha "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897"
@@ -36,6 +36,13 @@ en.ModelFailed=The AI model could not be downloaded (%1).%n%nContinue anyway? Ca
 fr.ModelTitle=Téléchargement du modèle IA
 fr.ModelDesc=Qwen3 1.7B (1,1 Go), une seule fois.
 fr.ModelFailed=Le modèle IA n'a pas pu être téléchargé (%1).%n%nContinuer quand même ? Canopy le téléchargera au premier lancement de l'analyse IA.
+en.AutoUpdate=Automatically check for updates when Canopy starts
+fr.AutoUpdate=Rechercher automatiquement les mises à jour au démarrage de Canopy
+en.UpdatesGroup=Updates:
+fr.UpdatesGroup=Mises à jour :
+
+[Tasks]
+Name: "autoupdate"; Description: "{cm:AutoUpdate}"; GroupDescription: "{cm:UpdatesGroup}"
 
 [Files]
 Source: "..\target\release\canopy.exe"; DestDir: "{app}"; DestName: "Canopy.exe"; Flags: ignoreversion
@@ -49,6 +56,7 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\Canopy.exe"
 
 [Run]
 Filename: "{app}\Canopy.exe"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Canopy.exe"; Flags: nowait skipifnotsilent
 
 [Code]
 var
@@ -92,9 +100,13 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   Dir: String;
 begin
-  if CurStep = ssPostInstall then begin
+  if (CurStep = ssPostInstall) and not WizardSilent then begin
     Dir := ExpandConstant('{userappdata}\Canopy');
     ForceDirectories(Dir);
     SaveStringToFile(Dir + '\lang.txt', ActiveLanguage, False);
+    if WizardIsTaskSelected('autoupdate') then
+      SaveStringToFile(Dir + '\updates.txt', 'auto', False)
+    else
+      SaveStringToFile(Dir + '\updates.txt', 'manual', False);
   end;
 end;

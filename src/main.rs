@@ -5,6 +5,7 @@ mod classify;
 mod llm;
 mod model;
 mod scan;
+mod update;
 
 use classify::Cat;
 use eframe::egui::{self, Color32, RichText};
@@ -144,7 +145,22 @@ enum LlmMsg {
 enum Tab {
     Files,
     Folders,
-    Ia,
+    Ai,
+}
+
+enum Upd {
+    Idle,
+    Checking(bool),
+    UpToDate,
+    Available(update::Release),
+    Downloading(update::Release),
+    Error(String),
+}
+
+enum UpdMsg {
+    Found(Option<update::Release>),
+    Ready(std::path::PathBuf),
+    Failed(String),
 }
 
 struct App {
@@ -174,6 +190,9 @@ struct App {
     llm_out: Vec<(String, String, String)>,
     status: String,
     dirty: bool,
+    upd: Upd,
+    upd_rx: Option<Receiver<UpdMsg>>,
+    auto_update: bool,
 }
 
 impl App {
@@ -209,9 +228,63 @@ impl App {
             llm_out: vec![],
             status: String::new(),
             dirty: false,
+            upd: Upd::Idle,
+            upd_rx: None,
+            auto_update: update::auto(),
         };
         a.start_scan();
+        if a.auto_update {
+            a.check_update(false);
+        }
         a
+    }
+
+    fn check_update(&mut self, manual: bool) {
+        if self.upd_rx.is_some() {
+            return;
+        }
+        self.upd = Upd::Checking(manual);
+        let (tx, rx) = channel();
+        self.upd_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(match update::latest() {
+                Ok(r) => UpdMsg::Found(update::newer(&r.version, update::VERSION).then_some(r)),
+                Err(e) => UpdMsg::Failed(e),
+            });
+        });
+    }
+
+    fn download_update(&mut self, r: update::Release) {
+        self.upd = Upd::Downloading(r.clone());
+        let (tx, rx) = channel();
+        self.upd_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(match update::download(&r) {
+                Ok(p) => UpdMsg::Ready(p),
+                Err(e) => UpdMsg::Failed(e),
+            });
+        });
+    }
+
+    fn poll_update(&mut self) {
+        let Some(rx) = &self.upd_rx else { return };
+        let msg = match rx.try_recv() {
+            Ok(m) => m,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => UpdMsg::Failed(t("la vérification s'est arrêtée", "the check stopped").into()),
+        };
+        self.upd_rx = None;
+        let manual = !matches!(self.upd, Upd::Checking(false));
+        self.upd = match msg {
+            UpdMsg::Found(Some(r)) => Upd::Available(r),
+            UpdMsg::Found(None) if manual => Upd::UpToDate,
+            UpdMsg::Ready(p) => match update::install(&p, i18n::en()) {
+                Ok(()) => std::process::exit(0),
+                Err(e) => Upd::Error(e),
+            },
+            UpdMsg::Failed(e) if manual => Upd::Error(e),
+            _ => Upd::Idle,
+        };
     }
 
     fn start_scan(&mut self) {
@@ -554,6 +627,73 @@ impl App {
         }
     }
 
+    fn update_popup(&mut self, ctx: &egui::Context) {
+        let mut next = None;
+        match &self.upd {
+            Upd::Idle | Upd::Checking(false) => {}
+            Upd::Checking(true) => popup(ctx, "update", t("Recherche de mises à jour", "Checking for updates"), |ui| {
+                bar(ui, None, 22.0, false);
+                ui.add_space(6.0);
+                ui.label(format!("Canopy {}", update::VERSION));
+            }),
+            Upd::UpToDate => popup(ctx, "update", t("Mises à jour", "Updates"), |ui| {
+                ui.label(tf!("Canopy est à jour (version {}).", "Canopy is up to date (version {}).", update::VERSION));
+                ui.add_space(6.0);
+                ui.vertical_centered(|ui| {
+                    if ui.button("OK").clicked() {
+                        next = Some(Upd::Idle);
+                    }
+                });
+            }),
+            Upd::Available(r) => popup(ctx, "update", t("Mise à jour disponible", "Update available"), |ui| {
+                let (v, size) = (&r.version, human(r.size));
+                ui.label(RichText::new(tf!("Version {v} ({size})", "Version {v} ({size})")).strong());
+                ui.label(RichText::new(tf!("Version installée : {}", "Installed version: {}", update::VERSION)).weak());
+                if !r.notes.trim().is_empty() {
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        ui.label(r.notes.trim());
+                    });
+                }
+                ui.add_space(8.0);
+                ui.vertical_centered(|ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button(format!("{} {}", ic::DOWNLOAD_SIMPLE, t("Installer et redémarrer", "Install and restart"))).clicked() {
+                            next = Some(Upd::Downloading(r.clone()));
+                        }
+                        if ui.button(t("Plus tard", "Later")).clicked() {
+                            next = Some(Upd::Idle);
+                        }
+                    });
+                });
+            }),
+            Upd::Downloading(r) => popup(ctx, "update", t("Téléchargement de la mise à jour", "Downloading the update"), |ui| {
+                let got = std::fs::metadata(update::part_path(r)).map(|m| m.len()).unwrap_or(0);
+                let f = (got > 0 && r.size > 0).then(|| got as f32 / r.size as f32);
+                bar(ui, f, 22.0, f.is_some());
+                ui.add_space(6.0);
+                let (a, b, v) = (human(got), human(r.size), &r.version);
+                ui.label(tf!("Canopy {v} — {a} sur {b}", "Canopy {v} — {a} of {b}"));
+                ui.label(RichText::new(t("Canopy redémarrera tout seul une fois la mise à jour installée.", "Canopy restarts on its own once the update is installed.")).small().weak());
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            }),
+            Upd::Error(e) => popup(ctx, "update", t("Mise à jour impossible", "Update failed"), |ui| {
+                ui.label(e);
+                ui.add_space(6.0);
+                ui.vertical_centered(|ui| {
+                    if ui.button("OK").clicked() {
+                        next = Some(Upd::Idle);
+                    }
+                });
+            }),
+        }
+        match next {
+            Some(Upd::Downloading(r)) => self.download_update(r),
+            Some(u) => self.upd = u,
+            None => {}
+        }
+    }
+
     fn progress_popup(&mut self, ctx: &egui::Context) {
         let mut cancel: Option<&std::sync::atomic::AtomicBool> = None;
         let (title, frac, detail, stats): (&str, Option<f32>, String, String) = if self.scan_rx.is_some() {
@@ -713,6 +853,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         self.poll();
+        self.poll_update();
         let busy = self.scan_rx.is_some() || self.del_rx.is_some() || self.llm_rx.is_some();
         if busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
@@ -742,6 +883,18 @@ impl eframe::App for App {
                     self.dirty = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.menu_button(ic::GEAR, |ui| {
+                        if ui.checkbox(&mut self.auto_update, t("Mises à jour automatiques", "Automatic updates")).changed() {
+                            update::set_auto(self.auto_update);
+                        }
+                        let can = self.upd_rx.is_none() && !busy;
+                        if ui.add_enabled(can, egui::Button::new(format!("{} {}", ic::ARROWS_CLOCKWISE, t("Rechercher les mises à jour", "Check for updates")))).clicked() {
+                            self.check_update(true);
+                            ui.close();
+                        }
+                        ui.separator();
+                        ui.label(RichText::new(format!("Canopy {}", update::VERSION)).weak());
+                    });
                     let mut en = i18n::en();
                     egui::ComboBox::from_id_salt("lang")
                         .selected_text(format!("{} {}", ic::GLOBE, if en { "English" } else { "Français" }))
@@ -759,7 +912,7 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Files, format!("{} {}", ic::FILE, t("Fichiers", "Files")));
                 ui.selectable_value(&mut self.tab, Tab::Folders, format!("{} {}", ic::FOLDER, t("Dossiers", "Folders")));
-                ui.selectable_value(&mut self.tab, Tab::Ia, format!("{} {}", ic::BRAIN, t("IA locale", "Local AI")));
+                ui.selectable_value(&mut self.tab, Tab::Ai, format!("{} {}", ic::BRAIN, t("IA locale", "Local AI")));
                 ui.separator();
                 ui.label(ic::MAGNIFYING_GLASS);
                 if ui.text_edit_singleline(&mut self.search).changed() {
@@ -848,6 +1001,12 @@ impl eframe::App for App {
         }
 
         self.progress_popup(ctx);
+        if !busy {
+            self.update_popup(ctx);
+        }
+        if self.upd_rx.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
 
         egui::Panel::left("cats").resizable(false).exact_size(270.0).show(ui, |ui| {
             let Some(d) = &self.data else { return };
@@ -883,7 +1042,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Files => self.files_tab(ui),
             Tab::Folders => self.dirs_tab(ui),
-            Tab::Ia => self.ia_tab(ui),
+            Tab::Ai => self.ai_tab(ui),
         });
     }
 }
@@ -1023,7 +1182,7 @@ impl App {
         }
     }
 
-    fn ia_tab(&mut self, ui: &mut egui::Ui) {
+    fn ai_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading(format!("{} {}", ic::BRAIN, t("LLM local : Qwen3 1.7B", "Local LLM: Qwen3 1.7B")));
         ui.label(tf!(
             "Un modèle de langage tourne sur ton processeur, hors ligne. Il examine les {LLM_FOLDERS} plus gros dossiers candidats \
