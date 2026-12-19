@@ -344,25 +344,31 @@ impl App {
                 }
             };
             if !bin.is_empty() {
-                set_current(t("Lecture de la corbeille…", "Reading the Recycle Bin…"));
-                let keys: std::collections::HashSet<String> = bin.iter().filter_map(|x| recycle_key(&x.1)).collect();
-                let mine: Vec<_> = trash::os_limited::list()
-                    .map(|all| all.into_iter().filter(|it| keys.contains(&it.id.to_string_lossy().to_lowercase())).collect())
-                    .unwrap_or_default();
-                let mut mine = mine.into_iter().peekable();
-                while mine.peek().is_some() && !p.cancel.load(Relaxed) {
-                    let part: Vec<_> = mine.by_ref().take(20).collect();
-                    set_current(&part[0].name.to_string_lossy());
-                    let n = part.len() as u64;
-                    let _ = trash::os_limited::purge_all(part);
-                    p.files.fetch_add(n, Relaxed);
+                let mut dirs = std::collections::BTreeSet::new();
+                for x in &bin {
+                    if p.cancel.load(Relaxed) {
+                        break;
+                    }
+                    set_current(&x.1);
+                    let path = std::path::Path::new(&x.1);
+                    if std::fs::remove_file(path).is_ok() || !path.exists() {
+                        ok.push(x.0);
+                        p.bytes.fetch_add(x.4, Relaxed);
+                        if recycle_key(&x.1).is_some() {
+                            let mut d = path.parent();
+                            while let Some(dir) = d.filter(|d| recycle_key(&d.to_string_lossy()).is_some()) {
+                                dirs.insert(dir.to_path_buf());
+                                d = dir.parent();
+                            }
+                        }
+                    } else {
+                        fails += 1;
+                    }
+                    p.files.fetch_add(1, Relaxed);
                 }
-                for x in bin.iter().filter(|x| !std::path::Path::new(&x.1).exists()) {
-                    ok.push(x.0);
-                    p.bytes.fetch_add(x.4, Relaxed);
+                for d in dirs.iter().rev() {
+                    let _ = std::fs::remove_dir(d);
                 }
-                fails += bin.len() - ok.len();
-                p.files.store(bin.len() as u64, Relaxed);
             }
             for x in &files {
                 if p.cancel.load(Relaxed) {
@@ -1233,24 +1239,25 @@ For safety, it can only confirm \"delete\" for recognised junk (caches, temporar
             }
             let mut pick = None;
             egui::ScrollArea::vertical().id_salt("llm").max_height(320.0).show(ui, |ui| {
-                egui::Grid::new("llm_grid").striped(true).num_columns(3).show(ui, |ui| {
-                    for (p, v, r) in &self.llm_out {
-                        let c = match v.as_str() {
-                            "delete" => GREEN,
-                            "keep" => RED,
-                            _ => ORANGE,
-                        };
-                        ui.colored_label(c, RichText::new(verdict_label(v)).strong());
-                        ui.vertical(|ui| {
-                            ui.label(p);
-                            ui.label(RichText::new(r).weak());
-                        });
-                        if v == "delete" && ui.button(t("Sélectionner", "Select")).clicked() {
+                for (p, v, r) in &self.llm_out {
+                    let c = match v.as_str() {
+                        "delete" => GREEN,
+                        "keep" => RED,
+                        _ => ORANGE,
+                    };
+                    ui.horizontal(|ui| {
+                        ui.add_sized([70.0, 18.0], egui::Label::new(RichText::new(verdict_label(v)).color(c).strong()));
+                        if v == "delete" && ui.small_button(t("Sélectionner", "Select")).clicked() {
                             pick = Some(p.clone());
                         }
-                        ui.end_row();
-                    }
-                });
+                        ui.add(egui::Label::new(p.as_str()).truncate()).on_hover_text(p.as_str());
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(78.0);
+                        ui.label(RichText::new(r).weak());
+                    });
+                    ui.add_space(4.0);
+                }
             });
             if let Some(p) = pick {
                 self.select_where(|d, i| d.files[i].cat.is_junk() && parent_dir(&d.files[i].path) == Some(p.as_str()), true);
