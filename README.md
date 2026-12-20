@@ -9,9 +9,12 @@ processor, helps decide what can go. The interface is in English or French.
 ## What it does
 
 - Scans all fixed and removable drives in parallel, with a file view and a folder view.
-- Sorts candidates into categories: Recycle Bin, temporary files, caches, logs and dumps, downloaded
-  installers, build artifacts, and files unused for a chosen number of days.
-- Never suggests Windows, Program Files, ProgramData, browsers, application data and caches (Discord,
+- Sorts candidates into categories: temporary files, caches, logs and dumps, downloaded installers, build
+  artifacts, and files unused for a chosen number of days.
+- Only suggests what is really idle: each category has a minimum age (2 days for temporary files and
+  logs, 7 for caches, 30 for installers), the folder must have been idle as long (for build artifacts, the
+  whole project), and other files only from 1 MB.
+- Never suggests the Recycle Bin, Windows, Program Files, ProgramData, browsers, application data and caches (Discord,
   Spotify…), `.exe`/`.dll` files, cloud folders or hidden system files. Games (Steam and others) are not
   scanned at all.
 - Sends files to the Recycle Bin, never deletes them outright, and skips any file used again since the scan.

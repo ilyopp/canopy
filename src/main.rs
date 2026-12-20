@@ -21,6 +21,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
 const DAY: i64 = 86_400;
+const SHARED_DIRS: &[&str] = &["\\appdata\\local\\temp", ":\\windows\\temp", "\\downloads", "\\téléchargements"];
 const LLM_FOLDERS: usize = 30;
 const GREEN: Color32 = Color32::from_rgb(80, 200, 120);
 const ORANGE: Color32 = Color32::from_rgb(230, 180, 60);
@@ -55,6 +56,7 @@ fn verdict_label(v: &str) -> &'static str {
 
 struct Data {
     files: Vec<FileRec>,
+    idle: Vec<i64>,
     deleted: Vec<bool>,
     sel: Vec<bool>,
     dir_total: HashMap<Box<str>, u64>,
@@ -70,31 +72,63 @@ struct Data {
 impl Data {
     fn build(r: scan::ScanResult) -> Self {
         let mut children: HashMap<Box<str>, Vec<Box<str>>> = HashMap::new();
-        for (d, _) in &r.dirs {
+        for (d, ..) in &r.dirs {
             if let Some(p) = parent_dir(d) {
                 children.entry(p.into()).or_default().push(d.clone());
             }
         }
         let n = r.files.len();
+        let now = now();
+        let dir_own: HashMap<&str, i64> = r.dirs.iter().map(|(d, _, own, _)| (&**d, *own)).collect();
+        let dir_tree: HashMap<&str, i64> = r.dirs.iter().map(|(d, _, _, all)| (&**d, *all)).collect();
+        let idle = r
+            .files
+            .iter()
+            .map(|f| {
+                let lower = f.path.to_lowercase();
+                let dev = (f.cat == Cat::Dev)
+                    .then(|| classify::dev_root(&lower))
+                    .flatten()
+                    .filter(|&i| lower.len() == f.path.len() && f.path.is_char_boundary(i))
+                    .map(|i| &f.path[..i]);
+                let shared = lower.rsplit_once('\\').is_some_and(|(d, _)| SHARED_DIRS.iter().any(|s| d.ends_with(s)));
+                let newest = match (shared, dev) {
+                    (true, _) => None,
+                    (false, Some(root)) => dir_tree.get(root).copied(),
+                    (false, None) => parent_dir(&f.path).and_then(|k| dir_own.get(k)).copied(),
+                };
+                let newest = newest.unwrap_or(f.last_used).max(f.last_used);
+                (now - newest).max(0) / DAY
+            })
+            .collect();
+        let dir_total = r.dirs.iter().map(|(d, s, ..)| (d.clone(), *s)).collect();
         Data {
+            idle,
             files: r.files,
             deleted: vec![false; n],
             sel: vec![false; n],
-            dir_total: r.dirs.into_iter().collect(),
+            dir_total,
             children,
             roots: r.roots,
             reclaim: HashMap::new(),
             cat_sizes: HashMap::new(),
             rows: vec![],
             scores: vec![0; n],
-            now: now(),
+            now,
         }
     }
     fn age(&self, i: usize) -> i64 {
         (self.now - self.files[i].last_used).max(0) / DAY
     }
     fn candidate(&self, i: usize, threshold: i64) -> bool {
-        !self.deleted[i] && (self.files[i].cat.is_junk() || self.age(i) >= threshold)
+        let (f, age, idle) = (&self.files[i], self.age(i), self.idle[i]);
+        if self.deleted[i] || f.size < f.cat.min_size() || age < f.cat.min_age() {
+            return false;
+        }
+        match f.cat {
+            c if c.is_junk() => idle >= c.min_age(),
+            _ => age >= threshold && idle >= threshold,
+        }
     }
     fn score(&self, i: usize) -> u8 {
         self.scores[i]
@@ -324,9 +358,9 @@ impl App {
 
     fn delete_selected(&mut self) {
         let Some(d) = &self.data else { return };
-        let items: Vec<(usize, String, bool, i64, u64)> = (0..d.files.len())
+        let items: Vec<(usize, String, i64, u64)> = (0..d.files.len())
             .filter(|&i| d.sel[i] && d.candidate(i, self.threshold))
-            .map(|i| (i, d.files[i].path.to_string(), d.files[i].cat == Cat::RecycleBin, d.files[i].last_used, d.files[i].size))
+            .map(|i| (i, d.files[i].path.to_string(), d.files[i].last_used, d.files[i].size))
             .collect();
         let p = Arc::new(Progress::default());
         self.del_progress = p.clone();
@@ -336,49 +370,21 @@ impl App {
         std::thread::spawn(move || {
             let mut ok = vec![];
             let mut fails = 0;
-            let (bin, files): (Vec<_>, Vec<_>) = items.into_iter().partition(|x| x.2);
             let set_current = |s: &str| {
                 if let Ok(mut c) = p.current.lock() {
                     c.clear();
                     c.push_str(s);
                 }
             };
-            if !bin.is_empty() {
-                let mut dirs = std::collections::BTreeSet::new();
-                for x in &bin {
-                    if p.cancel.load(Relaxed) {
-                        break;
-                    }
-                    set_current(&x.1);
-                    let path = std::path::Path::new(&x.1);
-                    if std::fs::remove_file(path).is_ok() || !path.exists() {
-                        ok.push(x.0);
-                        p.bytes.fetch_add(x.4, Relaxed);
-                        if recycle_key(&x.1).is_some() {
-                            let mut d = path.parent();
-                            while let Some(dir) = d.filter(|d| recycle_key(&d.to_string_lossy()).is_some()) {
-                                dirs.insert(dir.to_path_buf());
-                                d = dir.parent();
-                            }
-                        }
-                    } else {
-                        fails += 1;
-                    }
-                    p.files.fetch_add(1, Relaxed);
-                }
-                for d in dirs.iter().rev() {
-                    let _ = std::fs::remove_dir(d);
-                }
-            }
-            for x in &files {
+            for x in &items {
                 if p.cancel.load(Relaxed) {
                     break;
                 }
                 set_current(&x.1);
-                let unused = current_last_used(&x.1).is_none_or(|t| t <= x.3);
+                let unused = current_last_used(&x.1).is_none_or(|t| t <= x.2);
                 if unused && (trash::delete(&x.1).is_ok() || !std::path::Path::new(&x.1).exists()) {
                     ok.push(x.0);
-                    p.bytes.fetch_add(x.4, Relaxed);
+                    p.bytes.fetch_add(x.3, Relaxed);
                 } else {
                     fails += 1;
                 }
@@ -433,7 +439,7 @@ impl App {
     }
 
     fn vkey(&self, p: &str) -> String {
-        format!("v2|{}|{p}", if self.llm_en { "en" } else { "fr" })
+        format!("v3|{}|{p}", if self.llm_en { "en" } else { "fr" })
     }
 
     fn poll(&mut self) {
@@ -535,7 +541,7 @@ impl App {
     fn start_llm(&mut self) {
         self.llm_en = i18n::en();
         let Some(d) = &self.data else { return };
-        struct G { size: u64, ages: Vec<i64>, cats: HashMap<Cat, u64>, names: Vec<String>, junk: bool }
+        struct G { size: u64, ages: Vec<i64>, idle: i64, exts: HashMap<String, usize>, cats: HashMap<Cat, u64>, names: Vec<String>, junk: bool }
         let mut groups: HashMap<&str, G> = HashMap::new();
         for i in 0..d.files.len() {
             if !d.candidate(i, self.threshold) {
@@ -543,9 +549,12 @@ impl App {
             }
             let f = &d.files[i];
             let Some(p) = parent_dir(&f.path) else { continue };
-            let g = groups.entry(p).or_insert(G { size: 0, ages: vec![], cats: HashMap::new(), names: vec![], junk: true });
+            let g = groups.entry(p).or_insert(G { size: 0, ages: vec![], idle: i64::MAX, exts: HashMap::new(), cats: HashMap::new(), names: vec![], junk: true });
             g.size += f.size;
             g.ages.push(d.age(i));
+            g.idle = g.idle.min(d.idle[i]);
+            let ext = f.path.rsplit_once('.').filter(|(_, e)| !e.contains('\\')).map_or(String::new(), |(_, e)| e.to_lowercase());
+            *g.exts.entry(ext).or_default() += 1;
             *g.cats.entry(f.cat).or_default() += f.size;
             g.junk &= f.cat.is_junk();
             if g.names.len() < 4 {
@@ -558,22 +567,23 @@ impl App {
         let mut todo = vec![];
         for (p, mut g) in v.into_iter() {
             let cat = *g.cats.iter().max_by_key(|x| x.1).map(|x| x.0).unwrap_or(&Cat::Old);
-            if cat == Cat::RecycleBin {
-                continue;
-            }
             if out.len() + todo.len() >= LLM_FOLDERS {
                 break;
             }
             if let Some((verdict, reason)) = self.model.verdicts.get(&self.vkey(p)) {
-                out.push((p.to_string(), llm::guard(verdict.clone(), g.junk), reason.clone()));
+                out.push((p.to_string(), llm::guard(verdict.clone(), g.junk && g.idle >= 7), reason.clone()));
                 continue;
             }
             g.ages.sort_unstable();
+            let mut exts: Vec<_> = g.exts.into_iter().collect();
+            exts.sort_unstable_by_key(|(_, n)| std::cmp::Reverse(*n));
+            let types: Vec<String> = exts.iter().take(3).map(|(e, n)| if e.is_empty() { format!("no extension x{n}") } else { format!(".{e} x{n}") }).collect();
+            let total = human_in(d.dir_total.get(p).copied().unwrap_or(g.size), true);
             let desc = format!(
-                "Folder {p} | {} | {} | {} files, {} d | e.g. {}",
-                cat.label_in(true), human_in(g.size, true), g.ages.len(), g.ages[g.ages.len() / 2], g.names.join(", ")
+                "Folder {p} | {} | {} to free, folder holds {total} | {} files, median unused {} d | folder last used {} d ago | types: {} | e.g. {}",
+                cat.label_in(true), human_in(g.size, true), g.ages.len(), g.ages[g.ages.len() / 2], g.idle, types.join(", "), g.names.join(", ")
             );
-            todo.push((p.to_string(), desc, g.junk));
+            todo.push((p.to_string(), desc, g.junk && g.idle >= 7));
         }
         self.llm_out = out;
         if todo.is_empty() {
@@ -819,13 +829,6 @@ fn bar(ui: &mut egui::Ui, frac: Option<f32>, height: f32, label: bool) {
     }
 }
 
-fn recycle_key(path: &str) -> Option<String> {
-    let parts: Vec<&str> = path.split('\\').collect();
-    let item = parts.get(3)?;
-    let item = item.strip_prefix("$I").or_else(|| item.strip_prefix("$R")).map(|r| format!("$R{r}"))?;
-    Some(format!("{}\\{}\\{}\\{}", parts[0], parts[1], parts[2], item).to_lowercase())
-}
-
 fn current_last_used(path: &str) -> Option<i64> {
     let md = std::fs::metadata(path).ok()?;
     let t = |r: std::io::Result<std::time::SystemTime>| {
@@ -987,8 +990,8 @@ impl eframe::App for App {
             popup(ctx, "confirm", t("Confirmer", "Confirm"), |ui| {
                 ui.label(tf!("Envoyer {n} fichiers ({s}) à la corbeille ?", "Move {n} files ({s}) to the Recycle Bin?"));
                 ui.label(RichText::new(t(
-                    "Les éléments cochés déjà dans la corbeille seront, eux, supprimés définitivement.",
-                    "Selected items already in the Recycle Bin will be deleted permanently.",
+                    "Un fichier utilisé depuis le scan sera ignoré.",
+                    "Any file used since the scan is skipped.",
                 )).small().weak());
                 ui.add_space(6.0);
                 ui.vertical_centered(|ui| {
@@ -1037,8 +1040,8 @@ impl eframe::App for App {
             ui.separator();
             ui.label(
                 RichText::new(t(
-                    "Jamais proposés : Windows, Program Files, ProgramData, navigateurs, données et caches des applis (Discord, Spotify…), .exe/.dll, OneDrive, fichiers système cachés. Jeux exclus du scan.",
-                    "Never suggested: Windows, Program Files, ProgramData, browsers, app data and caches (Discord, Spotify…), .exe/.dll, OneDrive, hidden system files. Games are excluded from the scan.",
+                    "Proposé seulement si inutilisé et sans activité récente dans son dossier : temporaires et journaux après 2 j, caches après 7 j, installeurs et artefacts de build après 30 j, dossier (ou projet entier) inactif aussi longtemps, autres fichiers de 1 Mo et plus. Jamais proposés : corbeille, Windows, Program Files, ProgramData, navigateurs, données et caches des applis (Discord, Spotify…), .exe/.dll, OneDrive, fichiers système cachés. Jeux exclus du scan.",
+                    "Suggested only when unused and nothing nearby was used recently: temporary files and logs after 2 days, caches after 7 days, installers and build artifacts after 30 days, with the folder (or whole project) idle as long, other files from 1 MB. Never suggested: Recycle Bin, Windows, Program Files, ProgramData, browsers, app data and caches (Discord, Spotify…), .exe/.dll, OneDrive, hidden system files. Games are excluded from the scan.",
                 ))
                 .small()
                 .weak(),

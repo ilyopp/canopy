@@ -28,14 +28,14 @@ pub struct Progress {
 
 pub struct ScanResult {
     pub files: Vec<FileRec>,
-    pub dirs: Vec<(Box<str>, u64)>,
+    pub dirs: Vec<(Box<str>, u64, i64, i64)>,
     pub roots: Vec<Box<str>>,
 }
 
 struct Ctx<'a> {
     games: Vec<String>,
     files: Mutex<Vec<FileRec>>,
-    dirs: Mutex<Vec<(Box<str>, u64)>>,
+    dirs: Mutex<Vec<(Box<str>, u64, i64, i64)>>,
     p: &'a Progress,
 }
 
@@ -105,15 +105,25 @@ pub fn scan(roots: &[String], p: &Progress) -> ScanResult {
     }
 }
 
-fn walk(dir: String, lower: String, state: DirState, ctx: &Ctx) -> u64 {
+fn last_used(md: &std::fs::Metadata) -> i64 {
+    [md.accessed(), md.modified(), md.created()]
+        .into_iter()
+        .filter_map(|r| r.ok()?.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .max()
+        .unwrap_or(i64::MAX)
+}
+
+fn walk(dir: String, lower: String, state: DirState, ctx: &Ctx) -> (u64, i64) {
     if ctx.p.cancel.load(Relaxed) {
-        return 0;
+        return (0, 0);
     }
     let Ok(rd) = std::fs::read_dir(Path::new(&dir)) else {
         ctx.p.errors.fetch_add(1, Relaxed);
-        return 0;
+        return (0, 0);
     };
     let mut direct = 0u64;
+    let mut newest = 0i64;
     let mut subdirs = vec![];
     let mut recs = vec![];
     for e in rd.flatten() {
@@ -137,13 +147,13 @@ fn walk(dir: String, lower: String, state: DirState, ctx: &Ctx) -> u64 {
         }
         let size = md.len();
         direct += size;
+        let used = last_used(&md);
+        if used != i64::MAX {
+            newest = newest.max(used);
+        }
         if state == DirState::Normal && attrs & REPARSE == 0 {
             if let Some(cat) = classify(&format!("{lower}{lname}"), attrs & HIDDEN_SYSTEM == HIDDEN_SYSTEM) {
-                let t = |r: std::io::Result<std::time::SystemTime>| {
-                    r.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(i64::MAX, |d| d.as_secs() as i64)
-                };
-                let last_used = [md.accessed(), md.modified(), md.created()].into_iter().map(t).max().unwrap();
-                recs.push(FileRec { path: format!("{dir}{name}").into(), size, last_used, cat });
+                recs.push(FileRec { path: format!("{dir}{name}").into(), size, last_used: used, cat });
             }
         }
     }
@@ -155,10 +165,14 @@ fn walk(dir: String, lower: String, state: DirState, ctx: &Ctx) -> u64 {
     if let Ok(mut c) = ctx.p.current.try_lock() {
         c.clone_from(&dir);
     }
-    let sub: u64 = subdirs.into_par_iter().map(|(d, l, s)| walk(d, l, s, ctx)).sum();
+    let (sub, sub_newest) = subdirs
+        .into_par_iter()
+        .map(|(d, l, s)| walk(d, l, s, ctx))
+        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1.max(b.1)));
     let total = direct + sub;
-    ctx.dirs.lock().unwrap().push((dir.into(), total));
-    total
+    let all = newest.max(sub_newest);
+    ctx.dirs.lock().unwrap().push((dir.into(), total, newest, all));
+    (total, all)
 }
 
 pub fn parent_dir(d: &str) -> Option<&str> {

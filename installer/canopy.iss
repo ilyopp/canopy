@@ -1,5 +1,5 @@
 ﻿#define AppName "Canopy"
-#define AppVersion "1.1.1"
+#define AppVersion "1.2.0"
 #define ModelFile "Qwen3-1.7B-Q4_K_M.gguf"
 #define ModelUrl "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf"
 #define ModelSha "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897"

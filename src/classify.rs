@@ -1,6 +1,5 @@
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Cat {
-    RecycleBin,
     Temp,
     Cache,
     Logs,
@@ -12,8 +11,8 @@ pub enum Cat {
 }
 
 impl Cat {
-    pub const ALL: [Cat; 9] = [
-        Cat::RecycleBin, Cat::Temp, Cat::Cache, Cat::Logs, Cat::Installers,
+    pub const ALL: [Cat; 8] = [
+        Cat::Temp, Cat::Cache, Cat::Logs, Cat::Installers,
         Cat::Downloads, Cat::Dev, Cat::Old, Cat::Personal,
     ];
     pub fn label(self) -> &'static str {
@@ -22,7 +21,6 @@ impl Cat {
     pub fn label_in(self, en: bool) -> &'static str {
         let t = |fr, e| if en { e } else { fr };
         match self {
-            Cat::RecycleBin => t("Corbeille", "Recycle Bin"),
             Cat::Temp => t("Fichiers temporaires", "Temporary files"),
             Cat::Cache => t("Caches", "Caches"),
             Cat::Logs => t("Journaux & dumps", "Logs & dumps"),
@@ -34,11 +32,21 @@ impl Cat {
         }
     }
     pub fn is_junk(self) -> bool {
-        matches!(self, Cat::RecycleBin | Cat::Temp | Cat::Cache | Cat::Logs | Cat::Dev | Cat::Installers)
+        matches!(self, Cat::Temp | Cat::Cache | Cat::Logs | Cat::Dev | Cat::Installers)
+    }
+    pub fn min_age(self) -> i64 {
+        match self {
+            Cat::Temp | Cat::Logs => 2,
+            Cat::Cache => 7,
+            Cat::Installers | Cat::Dev => 30,
+            _ => 0,
+        }
+    }
+    pub fn min_size(self) -> u64 {
+        if self.is_junk() { 0 } else { 1 << 20 }
     }
     fn base_score(self) -> i32 {
         match self {
-            Cat::RecycleBin => 95,
             Cat::Temp => 90,
             Cat::Logs => 85,
             Cat::Cache => 80,
@@ -75,11 +83,11 @@ const PROTECTED: &[&str] = &[
 
 const EXCEPTIONS: &[&str] = &[
     ":\\windows\\temp\\", ":\\windows\\softwaredistribution\\download\\", ":\\windows\\logs\\",
-    ":\\windows\\minidump\\", ":\\programdata\\microsoft\\windows\\wer\\", ":\\$recycle.bin\\",
+    ":\\windows\\minidump\\", ":\\programdata\\microsoft\\windows\\wer\\",
 ];
 
 pub fn dir_state(p: &str, name: &str, parent: DirState, extra_games: &[String]) -> DirState {
-    if GAME_DIRS.contains(&name) || extra_games.iter().any(|g| p.starts_with(g.as_str())) {
+    if name == "$recycle.bin" || GAME_DIRS.contains(&name) || extra_games.iter().any(|g| p.starts_with(g.as_str())) {
         return DirState::Ignore;
     }
     if EXCEPTIONS.iter().any(|e| p.contains(e)) {
@@ -136,9 +144,6 @@ pub fn classify(p: &str, hidden_system: bool) -> Option<Cat> {
     }
     let name = p.rsplit('\\').next().unwrap_or(p);
     let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-    if p.contains("\\$recycle.bin\\") {
-        return Some(Cat::RecycleBin);
-    }
     if SENSITIVE_EXT.contains(&ext) || SENSITIVE_MARKERS.iter().any(|m| p.contains(m)) {
         return None;
     }
@@ -174,6 +179,10 @@ pub fn classify(p: &str, hidden_system: bool) -> Option<Cat> {
     Some(Cat::Old)
 }
 
+pub fn dev_root(lower: &str) -> Option<usize> {
+    DEV_MARKERS.iter().filter_map(|m| lower.find(m)).min().map(|i| i + 1)
+}
+
 pub fn score(cat: Cat, age_days: i64) -> u8 {
     let mut s = cat.base_score();
     s += match age_days {
@@ -182,7 +191,7 @@ pub fn score(cat: Cat, age_days: i64) -> u8 {
         d if d > 90 => 3,
         _ => 0,
     };
-    if cat.is_junk() && cat != Cat::RecycleBin && age_days < 2 {
+    if cat.is_junk() && age_days < 2 {
         s -= 40;
     }
     s.clamp(0, 100) as u8
@@ -218,6 +227,8 @@ mod tests {
         let n = DirState::Normal;
         assert_eq!(dir_state("c:\\windows\\", "windows", n, &[]), DirState::Protected);
         assert_eq!(dir_state("c:\\windows\\temp\\", "temp", DirState::Protected, &[]), DirState::Normal);
+        assert_eq!(dir_state("c:\\$recycle.bin\\", "$recycle.bin", n, &[]), DirState::Ignore);
+        assert_eq!(dev_root("d:\\proj\\target\\release\\x.rlib"), Some(8));
         assert_eq!(dir_state("d:\\steamlibrary\\", "steamlibrary", n, &[]), DirState::Ignore);
         assert_eq!(dir_state("e:\\jeux\\", "jeux", n, &["e:\\jeux\\".into()]), DirState::Ignore);
         assert!(score(Cat::Temp, 0) < score(Cat::Temp, 30));
