@@ -833,6 +833,18 @@ fn bar(ui: &mut egui::Ui, frac: Option<f32>, height: f32, label: bool) {
     }
 }
 
+fn check(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
+    let icon = if *on { ic::CHECK_SQUARE } else { ic::SQUARE };
+    let color = if *on { ui.visuals().selection.stroke.color } else { ui.visuals().text_color() };
+    let text = if label.is_empty() { egui::RichText::new(icon).color(color) } else { egui::RichText::new(format!("{icon} {label}")).color(color) };
+    let mut r = ui.add(egui::Button::new(text).frame(false));
+    if r.clicked() {
+        *on = !*on;
+        r.mark_changed();
+    }
+    r
+}
+
 fn current_last_used(path: &str) -> Option<i64> {
     std::fs::metadata(path).ok().map(|md| scan::last_used(&md))
 }
@@ -893,7 +905,7 @@ impl eframe::App for App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.menu_button(ic::GEAR, |ui| {
-                        if ui.checkbox(&mut self.auto_update, t("Mises à jour automatiques", "Automatic updates")).changed() {
+                        if check(ui, &mut self.auto_update, t("Mises à jour automatiques", "Automatic updates")).changed() {
                             update::set_auto(self.auto_update);
                         }
                         let can = self.upd_rx.is_none() && !busy;
@@ -905,12 +917,11 @@ impl eframe::App for App {
                         ui.label(RichText::new(format!("Canopy {}", update::VERSION)).weak());
                     });
                     let mut en = i18n::en();
-                    egui::ComboBox::from_id_salt("lang")
-                        .selected_text(format!("{} {}", ic::GLOBE, if en { "English" } else { "Français" }))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut en, false, "Français");
-                            ui.selectable_value(&mut en, true, "English");
-                        });
+                    ui.menu_button(format!("{} {} {}", ic::GLOBE, if en { "English" } else { "Français" }, ic::CARET_DOWN), |ui| {
+                        if ui.selectable_value(&mut en, false, "Français").clicked() || ui.selectable_value(&mut en, true, "English").clicked() {
+                            ui.close();
+                        }
+                    });
                     if en != i18n::en() {
                         i18n::set_en(en);
                         self.status.clear();
@@ -1093,7 +1104,7 @@ impl App {
                     let sc = d.score(i);
                     let f = &d.files[i];
                     row.col(|ui| {
-                        ui.checkbox(&mut d.sel[i], "");
+                        check(ui, &mut d.sel[i], "");
                     });
                     row.col(|ui| {
                         ui.label(human(f.size));

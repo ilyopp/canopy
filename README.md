@@ -48,8 +48,6 @@ To build the setup, install [Inno Setup 6](https://jrsoftware.org/isinfo.php), p
 
     ISCC.exe installer\canopy.iss    # Canopy-Setup-x.y.z.exe
 
-`assets/make_icon.ps1` draws the icon again.
-
 ## Local data
 
 Everything stays on your computer, in `%APPDATA%\Canopy`: the language (`lang.txt`), what the AI learned
