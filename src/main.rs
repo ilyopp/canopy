@@ -360,7 +360,11 @@ impl App {
         let Some(d) = &self.data else { return };
         let items: Vec<(usize, String, i64, u64)> = (0..d.files.len())
             .filter(|&i| d.sel[i] && d.candidate(i, self.threshold))
-            .map(|i| (i, d.files[i].path.to_string(), d.files[i].last_used, d.files[i].size))
+            .map(|i| {
+                let c = d.files[i].cat;
+                let req = if c.is_junk() { c.min_age() } else { self.threshold.max(c.min_age()) };
+                (i, d.files[i].path.to_string(), req, d.files[i].size)
+            })
             .collect();
         let p = Arc::new(Progress::default());
         self.del_progress = p.clone();
@@ -381,7 +385,7 @@ impl App {
                     break;
                 }
                 set_current(&x.1);
-                let unused = current_last_used(&x.1).is_none_or(|t| t <= x.2);
+                let unused = current_last_used(&x.1).is_none_or(|t| (now() - t) / DAY >= x.2);
                 if unused && (trash::delete(&x.1).is_ok() || !std::path::Path::new(&x.1).exists()) {
                     ok.push(x.0);
                     p.bytes.fetch_add(x.3, Relaxed);
@@ -830,11 +834,7 @@ fn bar(ui: &mut egui::Ui, frac: Option<f32>, height: f32, label: bool) {
 }
 
 fn current_last_used(path: &str) -> Option<i64> {
-    let md = std::fs::metadata(path).ok()?;
-    let t = |r: std::io::Result<std::time::SystemTime>| {
-        r.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(i64::MAX, |d| d.as_secs() as i64)
-    };
-    [md.accessed(), md.modified(), md.created()].into_iter().map(t).max()
+    std::fs::metadata(path).ok().map(|md| scan::last_used(&md))
 }
 
 fn open_in_explorer(path: &str) {

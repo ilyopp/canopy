@@ -105,7 +105,7 @@ pub fn scan(roots: &[String], p: &Progress) -> ScanResult {
     }
 }
 
-fn last_used(md: &std::fs::Metadata) -> i64 {
+pub fn last_used(md: &std::fs::Metadata) -> i64 {
     [md.accessed(), md.modified(), md.created()]
         .into_iter()
         .filter_map(|r| r.ok()?.duration_since(UNIX_EPOCH).ok())
